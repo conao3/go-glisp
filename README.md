@@ -1,4 +1,8 @@
-# go-glisp
+<p align="center"><img src="docs/assets/banner.png" alt="go-glisp: A small Lisp interpreter written in Go with an interactive REPL" width="880"></p>
+<p align="center"><strong>A small Lisp interpreter written in Go with an interactive REPL</strong></p>
+<p align="center"><a href="https://github.com/conao3/go-glisp/stargazers"><img src="https://img.shields.io/github/stars/conao3/go-glisp?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="#installation">Installation</a> | <a href="#usage">Usage</a> | <a href="#examples">Examples</a> | <a href="#license">License</a></p>
+<h1>go-glisp</h1>
 
 A Lisp interpreter written in Go. This project implements core Lisp primitives including lambda expressions, list operations, and a REPL for interactive evaluation.
 
