@@ -1,106 +1,136 @@
 package evaluator
 
 import (
+	"fmt"
+
 	"github.com/conao3/go-glisp/types"
 )
 
-func extendedFunctionEnv(arg_syms_ *types.Cons, args_ *types.Cons, env *types.Environment) *types.Environment {
-	extended_env := types.NewEnclosedEnvironment(env)
+type builtinFunc func(args []types.Expr, env *types.Environment) (types.Expr, error)
 
-	for {
-		arg_sym_ := arg_syms_.Car
-		arg_ := args_.Car
-
-		arg_sym := arg_sym_.(*types.Symbol)
-		arg := Eval(arg_, env)
-
-		extended_env.SetValue(arg_sym.Name, arg)
-
-		if arg_syms_.Cdr == &types.NIL && args_.Cdr == &types.NIL {
-			break
-		}
-		if arg_syms_.Cdr == &types.NIL || args_.Cdr == &types.NIL {
-			panic("argument length mismatch")
-		}
-		arg_syms_ = arg_syms_.Cdr.(*types.Cons)
-		args_ = args_.Cdr.(*types.Cons)
-	}
-
-	return extended_env
+type builtinSpec struct {
+	arity int // -1 means variadic.
+	call  builtinFunc
 }
 
-var builtin map[string]func(args *types.Cons, env *types.Environment) types.Expr
+var builtin map[string]builtinSpec
 
 func init() {
-	builtin = map[string]func(args *types.Cons, env *types.Environment) types.Expr{
-		"atom":   doAtom,
-		"eq":     doEq,
-		"car":    doCar,
-		"cdr":    doCdr,
-		"cons":   doCons,
-		"cond":   doCond,
-		"quote":  doQuote,
-		"lambda": doLambda,
-		"set":    doSet,
-		"fset":   doFset,
+	builtin = map[string]builtinSpec{
+		"atom":   {1, doAtom},
+		"eq":     {2, doEq},
+		"car":    {1, doCar},
+		"cdr":    {1, doCdr},
+		"cons":   {2, doCons},
+		"cond":   {-1, doCond},
+		"quote":  {1, doQuote},
+		"lambda": {2, doLambda},
+		"set":    {2, doSet},
+		"fset":   {2, doFset},
 	}
 }
 
-func Eval(expr types.Expr, env *types.Environment) types.Expr {
+func listElements(expr types.Expr) ([]types.Expr, bool) {
+	var elements []types.Expr
+	for expr != &types.NIL {
+		cell, ok := expr.(*types.Cons)
+		if !ok || cell == nil {
+			return nil, false
+		}
+		elements = append(elements, cell.Car)
+		expr = cell.Cdr
+	}
+	return elements, true
+}
+
+func lambdaParams(expr types.Expr) ([]*types.Symbol, error) {
+	params, ok := listElements(expr)
+	if !ok {
+		return nil, fmt.Errorf("lambda parameters must form a proper list")
+	}
+	symbols := make([]*types.Symbol, len(params))
+	for i, param := range params {
+		sym, ok := param.(*types.Symbol)
+		if !ok || sym == nil || sym == &types.NIL || sym == &types.T {
+			return nil, fmt.Errorf("lambda parameter %d must be a bindable symbol", i+1)
+		}
+		symbols[i] = sym
+	}
+	return symbols, nil
+}
+
+func applyLambda(fn types.Expr, args []types.Expr, env *types.Environment) (types.Expr, error) {
+	form, ok := listElements(fn)
+	if !ok || len(form) != 3 {
+		return nil, fmt.Errorf("expected a lambda with a parameter list and one body expression")
+	}
+	op, ok := form[0].(*types.Symbol)
+	if !ok || op == nil || op.Name != "lambda" {
+		return nil, fmt.Errorf("expected a lambda in function position")
+	}
+	params, err := lambdaParams(form[1])
+	if err != nil {
+		return nil, err
+	}
+	if len(params) != len(args) {
+		return nil, fmt.Errorf("lambda expects %d argument(s), got %d", len(params), len(args))
+	}
+	extended := types.NewEnclosedEnvironment(env)
+	for i, param := range params {
+		arg, err := EvalExpr(args[i], env)
+		if err != nil {
+			return nil, err
+		}
+		extended.SetValue(param.Name, arg)
+	}
+	return EvalExpr(form[2], extended)
+}
+
+// EvalExpr evaluates expr in env, reporting malformed forms as errors.
+func EvalExpr(expr types.Expr, env *types.Environment) (types.Expr, error) {
 	switch expr := expr.(type) {
 	case *types.Symbol:
-		r, ok := env.GetValue(expr.Name)
-		if !ok {
-			panic("undefined symbol")
+		if expr == &types.T || expr == &types.NIL {
+			return expr, nil
 		}
-		return r
+		if value, ok := env.GetValue(expr.Name); ok {
+			return value, nil
+		}
+		return nil, fmt.Errorf("undefined symbol: %s", expr.Name)
 	case types.Atom:
-		return expr
+		return expr, nil
 	case *types.Cons:
-		switch car := expr.Car.(type) {
+		args, ok := listElements(expr.Cdr)
+		if !ok {
+			return nil, fmt.Errorf("function arguments must form a proper list")
+		}
+		switch op := expr.Car.(type) {
 		case *types.Symbol:
-			fn, ok := env.GetFunction(car.Name)
-			if ok {
-				if fn.(*types.Cons).Car.(*types.Symbol).Name != "lambda" {
-					panic("this is not a function")
+			if fn, ok := env.GetFunction(op.Name); ok {
+				return applyLambda(fn, args, env)
+			}
+			if spec, ok := builtin[op.Name]; ok {
+				if spec.arity >= 0 && len(args) != spec.arity {
+					return nil, fmt.Errorf("%s expects %d argument(s), got %d", op.Name, spec.arity, len(args))
 				}
-				arg_syms := fn.(*types.Cons).Cdr.(*types.Cons).Car.(*types.Cons)
-				body := fn.(*types.Cons).Cdr.(*types.Cons).Cdr.(*types.Cons).Car
-				args := expr.Cdr.(*types.Cons)
-
-				extended_env := extendedFunctionEnv(arg_syms, args, env)
-
-				return Eval(body, extended_env)
+				return spec.call(args, env)
 			}
-
-			fn_builtin, ok_builtin := builtin[car.Name]
-			if ok_builtin {
-				return fn_builtin(expr.Cdr.(*types.Cons), env)
-			}
-
-			panic("undefined function")
+			return nil, fmt.Errorf("undefined function: %s", op.Name)
 		case *types.Cons:
-			switch caar := car.Car.(type) {
-			case *types.Symbol:
-				switch caar.Name {
-				case "lambda":
-					arg_syms := car.Cdr.(*types.Cons).Car.(*types.Cons)
-					body := car.Cdr.(*types.Cons).Cdr.(*types.Cons).Car
-					args := expr.Cdr.(*types.Cons)
-
-					extended_env := extendedFunctionEnv(arg_syms, args, env)
-
-					return Eval(body, extended_env)
-				default:
-					panic("not implemented")
-				}
-			default:
-				panic("not implemented")
-			}
+			return applyLambda(op, args, env)
 		default:
-			panic("unreachable")
+			return nil, fmt.Errorf("expected a function name or lambda in function position")
 		}
 	default:
-		panic("unreachable")
+		return nil, fmt.Errorf("invalid expression")
 	}
+}
+
+// Eval evaluates expr in env and panics on errors.
+func Eval(expr types.Expr, env *types.Environment) types.Expr {
+	value, err := EvalExpr(expr, env)
+	if err != nil {
+		panic(err.Error())
+	}
+	return value
 }
